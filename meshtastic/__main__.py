@@ -40,6 +40,7 @@ try:
 except ImportError as e:
     have_test = False
 
+import meshtastic.gfsk_ota
 import meshtastic.ota
 import meshtastic.util
 import meshtastic.serial_interface
@@ -547,6 +548,61 @@ def onConnected(interface):
                     time.sleep(2)
 
             print("\nOTA update completed successfully!")
+
+        pending_gfsk_actions = None
+        if getattr(args, "gfsk_ota", False):
+            closeNow = True
+            ota_hash = b""
+            if getattr(args, "gfsk_flash", None):
+                ota_hash = meshtastic.gfsk_ota.parse_nrf52_dfu_zip(args.gfsk_flash).fw_sha256
+
+            req_freq_hz = 0
+            req_bw_khz = int(getattr(args, "gfsk_bw", None) or 0)
+            if getattr(args, "gfsk_freq", None) is not None:
+                req_freq_hz = int(round(float(args.gfsk_freq) * 1_000_000.0))
+                if req_bw_khz == 0:
+                    req_bw_khz = 250
+            elif getattr(args, "gfsk_channel", None):
+                region_code = interface.localNode.localConfig.lora.region
+                req_freq_hz, req_bw_khz = meshtastic.gfsk_ota.resolve_gfsk_channel(
+                    region_code=region_code,
+                    channel=args.gfsk_channel,
+                    bw_khz=req_bw_khz or None,
+                )
+
+            target_node = interface.getNode(args.dest, False, **getNode_kwargs)
+            print(
+                f"Requesting GFSK OTA DFU on {args.dest} "
+                f"(freq_hz={req_freq_hz or 'auto'}, bw_khz={req_bw_khz or 'auto'})..."
+            )
+            ota_resp = target_node.startGfskOTA(
+                freq_hz=req_freq_hz,
+                bw_khz=req_bw_khz,
+                ota_file_hash=ota_hash,
+            )
+            print(f"GFSK OTA armed on target 0x{ota_resp.target_id:08X}:")
+            print(f"  target_id : 0x{ota_resp.target_id:08X}")
+            print(f"  auth_key  : {ota_resp.auth_key.hex()}")
+            print(f"  freq_hz   : {ota_resp.freq_hz} ({ota_resp.freq_hz / 1e6:.3f} MHz)")
+            print(f"  bw_khz    : {ota_resp.bw_khz}")
+
+            if (
+                getattr(args, "gfsk_test", None) is not None
+                or getattr(args, "gfsk_flash", None)
+                or getattr(args, "gfsk_exit", False)
+            ):
+                pending_gfsk_actions = {
+                    "auth_key": bytes(ota_resp.auth_key),
+                    "target_id": int(ota_resp.target_id),
+                    "freq_hz": int(ota_resp.freq_hz),
+                    "bw_khz": int(ota_resp.bw_khz),
+                    "proxy_hint": getattr(args, "gfsk_proxy", None),
+                    "tx_power": int(getattr(args, "gfsk_tx_power", 10)),
+                    "test_frames": getattr(args, "gfsk_test", None),
+                    "do_exit": bool(getattr(args, "gfsk_exit", False)),
+                    "flash_zip_path": getattr(args, "gfsk_flash", None),
+                    "bad_hmac": bool(getattr(args, "gfsk_bad_hmac", False)),
+                }
 
         if args.enter_dfu:
             closeNow = True
@@ -1229,6 +1285,11 @@ def onConnected(interface):
         if completed_get and did_close_interface:
             print("Completed getting preferences")
 
+        if pending_gfsk_actions is not None:
+            print("Waiting 6.5s for target to enter GFSK DFU mode...")
+            time.sleep(6.5)
+            meshtastic.gfsk_ota.run_gfsk_proxy_actions(**pending_gfsk_actions)
+
     except Exception as ex:
         print(f"Aborting due to: {ex}")
         interface.close()  # close the connection now, so that our app exits
@@ -1631,6 +1692,44 @@ def common():
         if hasattr(args, 'ota_update') and args.ota_update is not None:
             if not os.path.isfile(args.ota_update):
                 meshtastic.util.our_exit(f"Error: OTA firmware file not found: {args.ota_update}", 1)
+        if getattr(args, "gfsk_flash", None):
+            if not os.path.isfile(args.gfsk_flash):
+                meshtastic.util.our_exit(f"Error: GFSK firmware file not found: {args.gfsk_flash}", 1)
+
+        standalone_gfsk = (
+            not getattr(args, "gfsk_ota", False)
+            and (
+                getattr(args, "gfsk_test", None) is not None
+                or getattr(args, "gfsk_exit", False)
+                or getattr(args, "gfsk_flash", None) is not None
+            )
+        )
+        if standalone_gfsk:
+            if not getattr(args, "gfsk_auth_key", None):
+                meshtastic.util.our_exit(
+                    "Error: --gfsk-auth-key is required when running --gfsk-test/--gfsk-exit/--gfsk-flash without --gfsk-ota",
+                    1,
+                )
+            auth_key = meshtastic.gfsk_ota.parse_auth_key(args.gfsk_auth_key)
+            target_id = (
+                meshtastic.gfsk_ota.parse_target_id(args.gfsk_target_id)
+                if getattr(args, "gfsk_target_id", None)
+                else None
+            )
+            freq_hz = int(round(float(args.gfsk_freq) * 1_000_000.0)) if getattr(args, "gfsk_freq", None) else None
+            meshtastic.gfsk_ota.run_gfsk_proxy_actions(
+                auth_key=auth_key,
+                target_id=target_id,
+                freq_hz=freq_hz,
+                bw_khz=getattr(args, "gfsk_bw", None),
+                proxy_hint=getattr(args, "gfsk_proxy", None),
+                tx_power=int(getattr(args, "gfsk_tx_power", 10)),
+                test_frames=getattr(args, "gfsk_test", None),
+                do_exit=bool(getattr(args, "gfsk_exit", False)),
+                flash_zip_path=getattr(args, "gfsk_flash", None),
+                bad_hmac=bool(getattr(args, "gfsk_bad_hmac", False)),
+            )
+            meshtastic.util.our_exit("", 0)
 
         # OTA (WiFi/BLE) only needs the local node to send the admin request and then
         # streams the firmware directly; it never reads the node DB. Skip fetching it so a
@@ -2352,6 +2451,75 @@ def addRemoteAdminArgs(parser: argparse.ArgumentParser) -> argparse.ArgumentPars
         "Specify the path to the firmware file.",
         metavar="FIRMWARE_FILE",
         action="store",
+    )
+
+    outer.add_argument(
+        "--gfsk-ota",
+        help="Trigger authenticated GFSK OTA DFU mode on an nRF52840 destination node",
+        action="store_true",
+    )
+    outer.add_argument(
+        "--gfsk-channel",
+        help="GFSK OTA frequency preset or MHz: auto (default), current, long_turbo, medium_turbo, short_turbo, or MHz",
+        default=None,
+    )
+    outer.add_argument(
+        "--gfsk-bw",
+        help="GFSK OTA channel bandwidth in kHz (250=80kbps NARROW, 500=250kbps WIDE)",
+        type=int,
+        choices=[250, 500],
+        default=None,
+    )
+    outer.add_argument(
+        "--gfsk-freq",
+        help="Exact GFSK OTA center frequency in MHz (overrides --gfsk-channel)",
+        type=float,
+        default=None,
+    )
+    outer.add_argument(
+        "--gfsk-proxy",
+        help="BLE proxy name substring or MAC address (e.g. GDFU-1234)",
+        default=None,
+    )
+    outer.add_argument(
+        "--gfsk-tx-power",
+        help="GFSK TX power in dBm (1..22, default 10)",
+        type=int,
+        default=10,
+    )
+    outer.add_argument(
+        "--gfsk-auth-key",
+        help="16-byte GFSK auth key as 32 hex chars (for standalone proxy commands)",
+        default=None,
+    )
+    outer.add_argument(
+        "--gfsk-target-id",
+        help="Target node BLE/GDFU ID (e.g. 0xE665DE14) for standalone proxy commands",
+        default=None,
+    )
+    outer.add_argument(
+        "--gfsk-test",
+        help="Run authenticated GFSK pre-flash link test with N frames (default 40)",
+        nargs="?",
+        const=40,
+        type=int,
+        default=None,
+    )
+    outer.add_argument(
+        "--gfsk-exit",
+        help="Send authenticated EXIT to reboot target out of GFSK DFU back into Meshtastic",
+        action="store_true",
+    )
+    outer.add_argument(
+        "--gfsk-flash",
+        help="Flash an nRF52 DFU .zip archive over GFSK via the BLE proxy",
+        metavar="DFU_ZIP",
+        default=None,
+    )
+    outer.add_argument(
+        "--gfsk-bad-hmac",
+        help=argparse.SUPPRESS,
+        action="store_true",
     )
 
     group.add_argument(

@@ -3,6 +3,7 @@
 
 import base64
 import logging
+import threading
 import time
 
 from typing import Optional, Union, List
@@ -766,6 +767,53 @@ class Node:
         p.ota_request.ota_hash = ota_file_hash
 
         return self._sendAdmin(p)
+
+    def startGfskOTA(
+        self,
+        freq_hz: int = 0,
+        bw_khz: int = 0,
+        ota_file_hash: bytes = b"",
+        timeout: float = 30.0,
+    ) -> admin_pb2.AdminMessage.OTAResponse:
+        """Request authenticated GFSK OTA DFU mode (local or remote PKI) and return OTAResponse."""
+        self.ensureSessionKey()
+        p = admin_pb2.AdminMessage()
+        p.ota_request.reboot_ota_mode = admin_pb2.OTAMode.OTA_GFSK
+        p.ota_request.ota_hash = ota_file_hash
+        p.ota_request.freq_hz = int(freq_hz)
+        p.ota_request.bw_khz = int(bw_khz)
+
+        done_evt = threading.Event()
+        result: dict = {"response": None, "error": None}
+
+        def _on_response(pkt):
+            decoded = pkt.get("decoded", {})
+            routing = decoded.get("routing")
+            if routing is not None:
+                err = routing.get("errorReason", "NONE")
+                if err != "NONE":
+                    result["error"] = err
+                    ack = getattr(self.iface, "_acknowledgment", None)
+                    if ack is not None:
+                        ack.receivedNak = True
+                    done_evt.set()
+                    return
+            admin_msg = decoded.get("admin", {}).get("raw")
+            if admin_msg is not None and admin_msg.HasField("ota_response"):
+                result["response"] = admin_msg.ota_response
+                ack = getattr(self.iface, "_acknowledgment", None)
+                if ack is not None:
+                    ack.receivedAck = True
+                done_evt.set()
+
+        self._sendAdmin(p, wantResponse=True, onResponse=_on_response)
+        if not done_evt.wait(timeout):
+            raise TimeoutError("Timed out waiting for GFSK OTAResponse")
+        if result["error"] is not None:
+            raise RuntimeError(f"GFSK OTA request failed: {result['error']}")
+        if result["response"] is None:
+            raise RuntimeError("GFSK OTA response missing ota_response payload")
+        return result["response"]
 
     def enterDFUMode(self):
         """Tell the node to enter DFU mode (NRF52)."""
